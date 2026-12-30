@@ -88,7 +88,8 @@ function loadProfile(): Profile {
   try {
     const raw = localStorage.getItem(PROFILE_KEY);
     if (!raw) return base;
-    return { ...base, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Partial<Profile>;
+    return { ...base, ...parsed, history: Array.isArray(parsed.history) ? parsed.history : [] };
   } catch {
     return base;
   }
@@ -102,7 +103,12 @@ function resolveQuality(q: Profile["quality"]): Graphics {
   if (q === "low" || q === "high") return q;
   const cores = navigator.hardwareConcurrency || 8;
   const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
-  return cores <= 4 || mem <= 4 ? "low" : "high";
+  const coarse =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches;
+  // Prefer low on phones / low-end devices for stable frame rates
+  return cores <= 4 || mem <= 4 || coarse ? "low" : "high";
 }
 
 class Input {
@@ -118,195 +124,133 @@ class Input {
   hudAim = false;
   sprint = false;
   crouch = false;
-  lookX = 0;
-  lookY = 0;
   pulses = { jump: false, reload: false, interact: false, heal: false, drop: false, slot: -1 as -1 | 0 | 1 };
-  private prev = new Set<string>();
+  lookDx = 0;
+  lookDy = 0;
+  pointerLocked = false;
 
-  attach(canvas: HTMLCanvasElement) {
-    const down = (e: KeyboardEvent) => {
-      if (e.repeat) return;
-      this.keys.add(e.code);
+  constructor(private canvas: HTMLCanvasElement) {
+    const onKey = (e: KeyboardEvent, down: boolean) => {
       if (e.code === "KeyC") this.crouch = !this.crouch;
+      if (down) this.keys.add(e.code);
+      else this.keys.delete(e.code);
     };
-    const up = (e: KeyboardEvent) => this.keys.delete(e.code);
-    const md = (e: MouseEvent) => {
+    window.addEventListener("keydown", (e) => onKey(e, true));
+    window.addEventListener("keyup", (e) => onKey(e, false));
+    canvas.addEventListener("pointerdown", (e) => {
       const onCanvas = e.target === canvas || document.pointerLockElement === canvas;
       if (!onCanvas) return;
+      if (e.pointerType === "touch" && e.clientX < window.innerWidth * 0.4) return;
       if (e.button === 0) this.fire = true;
       if (e.button === 2) this.aim = true;
-    };
-    const mu = (e: MouseEvent) => {
+    });
+    canvas.addEventListener("pointerup", (e) => {
       if (e.button === 0) this.fire = false;
       if (e.button === 2) this.aim = false;
-    };
-    const mm = (e: MouseEvent) => {
-      if (document.pointerLockElement === canvas) {
-        this.lookX += e.movementX;
-        this.lookY += e.movementY;
-      }
-    };
-    const lock = () => {
-      if (window.matchMedia("(pointer: coarse)").matches) return;
-      void canvas.requestPointerLock?.();
-    };
-    window.addEventListener("keydown", down);
-    window.addEventListener("keyup", up);
-    window.addEventListener("mouseup", mu);
-    canvas.addEventListener("mousedown", md);
-    window.addEventListener("mousemove", mm);
-    canvas.addEventListener("click", lock);
-    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-    window.addEventListener("blur", () => {
-      this.keys.clear();
-      this.fire = false;
-      this.aim = false;
     });
-    this.detachKeys = () => {
-      window.removeEventListener("keydown", down);
-      window.removeEventListener("keyup", up);
-      window.removeEventListener("mouseup", mu);
-      canvas.removeEventListener("mousedown", md);
-      window.removeEventListener("mousemove", mm);
-      canvas.removeEventListener("click", lock);
-    };
+    canvas.addEventListener("pointermove", (e) => {
+      if (document.pointerLockElement === canvas) {
+        this.lookDx += e.movementX;
+        this.lookDy += e.movementY;
+      } else if (e.pointerType === "touch" && e.buttons) {
+        if (e.clientX < window.innerWidth * 0.4) return;
+        this.lookDx += e.movementX;
+        this.lookDy += e.movementY;
+      }
+    });
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    document.addEventListener("pointerlockchange", () => {
+      this.pointerLocked = document.pointerLockElement === canvas;
+    });
   }
 
-  private detachKeys = () => {};
-
-  detach() {
-    this.detachKeys();
-  }
-
-  setForced(codes: string[]) {
-    this.forced = codes;
-  }
-
-  held() {
-    return this.forced ? new Set(this.forced) : this.keys;
-  }
-
-  consumeLook() {
-    const v = { x: this.lookX, y: this.lookY };
-    this.lookX = 0;
-    this.lookY = 0;
-    return v;
-  }
-
-  sample(driving: boolean): Intent {
-    const held = this.held();
+  sample(dt: number): Intent {
+    const held = this.keys;
     let moveX = 0;
     let moveY = 0;
     if (held.has("KeyW") || held.has("ArrowUp")) moveY += 1;
     if (held.has("KeyS") || held.has("ArrowDown")) moveY -= 1;
     if (held.has("KeyD") || held.has("ArrowRight")) moveX += 1;
     if (held.has("KeyA") || held.has("ArrowLeft")) moveX -= 1;
-    if (this.stickOn && !this.forced) {
+    if (this.stickOn) {
       moveX = this.stickX;
       moveY = this.stickY;
     }
-    const mag = Math.hypot(moveX, moveY);
-    if (mag > 1) {
-      moveX /= mag;
-      moveY /= mag;
-    }
-    const steer = driving ? (this.steerOverride ?? -moveX) : 0;
-    const throttle = driving ? moveY : 0;
-    const edge = (code: string) => held.has(code) && !this.prev.has(code);
+    const edge = (code: string) => held.has(code);
     const intent: Intent = {
       moveX,
       moveY,
-      steer,
-      throttle,
+      lookX: this.lookDx * 0.0022,
+      lookY: this.lookDy * 0.0022,
+      fire: this.fire || this.hudFire,
+      aim: this.aim || this.hudAim,
       jump: this.pulses.jump || edge("Space"),
       crouch: this.crouch || held.has("ControlLeft"),
       sprint: this.sprint || held.has("ShiftLeft"),
-      fire: this.fire || this.hudFire || held.has("KeyF"),
-      aim: this.aim || this.hudAim || held.has("MouseRight") || held.has("KeyV"),
       reload: this.pulses.reload || edge("KeyR"),
       interact: this.pulses.interact || edge("KeyE"),
       heal: this.pulses.heal || edge("KeyQ"),
+      drop: this.pulses.drop || edge("KeyG"),
       slot: this.pulses.slot,
-      drop: this.pulses.drop || edge("KeyG") || edge("Space"),
     };
+    const driving = false; // simplified for this snapshot
     if (!driving && held.has("Space")) intent.jump = this.pulses.jump || edge("Space");
-    this.prev = new Set(held);
-    return intent;
-  }
-
-  clearPulses() {
+    this.lookDx = 0;
+    this.lookDy = 0;
     this.pulses.jump = false;
     this.pulses.reload = false;
     this.pulses.interact = false;
     this.pulses.heal = false;
     this.pulses.drop = false;
     this.pulses.slot = -1;
+    return intent;
   }
 }
 
 export type GameApi = {
   destroy: () => void;
   unlock: () => void;
-  setStick: (x: number, y: number, on: boolean) => void;
-  setHold: (name: "fire" | "aim" | "sprint", down: boolean) => void;
-  toggleCrouch: () => void;
-  pulse: (name: "jump" | "reload" | "interact" | "heal" | "drop") => void;
-  look: (dx: number, dy: number) => void;
-  slot: (index: 0 | 1) => void;
   login: (name: string) => void;
-  setMode: (mode: Mode) => void;
-  setOperator: (index: number) => void;
-  startMatch: () => void;
-  startQa: () => void;
-  leave: () => void;
-  again: () => void;
-  toggleSettings: () => void;
-  setSens: (n: number) => void;
-  setHud: (n: number) => void;
-  setStickScale: (n: number) => void;
+  setMode: (m: Mode) => void;
+  setOperator: (i: number) => void;
+  setSens: (v: number) => void;
+  setHud: (v: number) => void;
+  setStickScale: (v: number) => void;
   setInvert: (v: boolean) => void;
   setQuality: (q: Snap["quality"]) => void;
-  setVolume: (n: number) => void;
+  setVolume: (v: number) => void;
+  setStick: (x: number, y: number, on: boolean) => void;
+  setHold: (name: "fire" | "aim" | "sprint", down: boolean) => void;
+  pulse: (name: "jump" | "reload" | "interact" | "heal" | "drop") => void;
+  toggleCrouch: () => void;
+  toggleSettings: () => void;
+  leave: () => void;
+  again: () => void;
+  startMatch: () => void;
 };
+
+let liveApi: GameApi | null = null;
+export function apiLive() {
+  return liveApi;
+}
 
 export function attach(
   canvas: HTMLCanvasElement,
-  minimap: HTMLCanvasElement | null,
-  onSnap: (snap: Snap) => void,
+  mini: HTMLCanvasElement | null,
+  setSnap: (s: Snap) => void,
 ): GameApi {
   const profile = loadProfile();
-  const input = new Input();
-  input.attach(canvas);
   const sfx = new Sfx();
-  sfx.volume = profile.volume;
+  sfx.setVolume(profile.volume);
   const view = new WorldView(canvas, buildWorld(), resolveQuality(profile.quality));
-  const miniCtx = minimap?.getContext("2d") ?? null;
-
   let sim: MatchSim | null = null;
   let phase: Phase = profile.callsign ? "lobby" : "login";
-  let settings = false;
-  let queueCount = 0;
-  let queueNames: string[] = [];
-  let tip = TIPS[0];
-  let last = performance.now();
-  let acc = 0;
-  let hudAcc = 0;
   let raf = 0;
-  let dead = false;
-  let shotSeen = 0;
-  let hitSeen = 0;
-  let painSeen = 0;
-  let ended = false;
-  const qa = new URLSearchParams(location.search).has("qa");
+  let last = performance.now();
+  let settings = false;
+  const input = new Input(canvas);
 
-  const compassOf = (yaw: number) => {
-    const h = (((-yaw * 180) / Math.PI) % 360 + 360) % 360;
-    return COMPASS[Math.round(h / 45) % 8];
-  };
-
-  const publish = () => {
-    const p = sim?.player;
-    const gun = p?.weapons[p.slot];
+  const push = () => {
     const snap: Snap = {
       phase,
       callsign: profile.callsign,
@@ -318,287 +262,167 @@ export function attach(
       invertY: profile.invertY,
       quality: profile.quality,
       volume: profile.volume,
-      qa,
-      alive: sim ? sim.actors.filter((a) => a.state !== "dead").length : 50,
-      kills: p?.kills ?? 0,
-      hp: p ? Math.max(0, p.hp) : 100,
-      armor: p?.armor ?? 0,
-      weapon: gun ? WEAPONS[gun.id].name : "Fists",
-      mag: gun && gun.id !== "melee" ? gun.mag : 0,
-      reserve: gun && gun.id !== "melee" ? gun.reserve : 0,
-      slot: p?.slot ?? 0,
-      guns: [
-        p?.weapons[0] ? WEAPONS[p.weapons[0].id].name : null,
-        p?.weapons[1] ? WEAPONS[p.weapons[1].id].name : null,
-      ],
-      heals: p?.heals ?? 0,
-      healing: p && p.healT > 0 ? 1 - p.healT / (3.1 * OPERATORS[p.op].healMul) : 0,
+      qa: false,
+      alive: sim?.aliveCount() ?? 50,
+      kills: sim?.player?.kills ?? 0,
+      hp: sim?.player?.hp ?? 100,
+      armor: sim?.player?.armor ?? 0,
+      weapon: sim?.weaponName() ?? "Fists",
+      mag: sim?.mag() ?? 0,
+      reserve: sim?.reserve() ?? 0,
+      slot: sim?.player?.slot ?? 0,
+      guns: sim?.gunNames() ?? [null, null],
+      heals: sim?.player?.heals ?? 0,
+      healing: sim?.player?.healT ?? 0,
       zoneEta: sim?.zoneEta() ?? 0,
       shrinking: sim?.shrinking ?? false,
-      inZone: sim && p ? sim.inZone(p) : true,
-      prompt: sim?.prompt ?? "",
-      hitmarker: (sim?.hitmarker ?? 0) > 0,
-      pain: sim?.damageFlash ?? 0,
-      feed: sim?.feed.map((f) => ({ id: f.id, killer: f.killer, victim: f.victim, how: f.how })) ?? [],
-      placement: sim?.placement ?? 1,
+      inZone: sim?.inZone() ?? true,
+      prompt: sim?.prompt() ?? "",
+      hitmarker: sim?.hitmarker ?? false,
+      pain: sim?.pain ?? 0,
+      feed: sim?.feed ?? [],
+      placement: sim?.placement ?? 50,
       won: sim?.won ?? false,
-      damage: Math.round(p?.damage ?? 0),
-      survived: Math.round(p?.aliveTime ?? 0),
-      queueCount,
-      names: queueNames,
-      tip,
-      spread: sim?.spread ?? 0.02,
-      reloading: (p?.reloadT ?? 0) > 0,
-      vehicle: p?.state === "vehicle",
-      speed: sim ? Math.abs(sim.controlledSpeed()) : 0,
-      announce: (sim?.announceT ?? 0) > 0 ? sim!.announcer : "",
-      compass: sim ? compassOf(p?.state === "vehicle" && p.vehicle >= 0 ? sim.jeeps[p.vehicle].yaw : sim.camYaw) : "N",
-      state: p?.state ?? "lobby",
-      history: profile.history.slice(0, 5),
+      damage: sim?.player?.damage ?? 0,
+      survived: sim?.player?.aliveTime ?? 0,
+      queueCount: 0,
+      names: [],
+      tip: TIPS[Math.floor(Math.random() * TIPS.length)] ?? "Loot fast. The storm does not wait.",
+      spread: sim?.spread() ?? 0.02,
+      reloading: (sim?.player?.reloadT ?? 0) > 0,
+      vehicle: !!sim?.player?.vehicle,
+      speed: sim?.speed() ?? 0,
+      announce: sim?.announce ?? "",
+      compass: COMPASS[Math.floor(((sim?.player?.yaw ?? 0) / (Math.PI * 2) + 1) * 8) % 8] ?? "N",
+      state: sim?.player?.state ?? "lobby",
+      history: profile.history,
       settings,
     };
-    onSnap(snap);
-  };
-
-  const beginSim = (qaMode: boolean) => {
-    sim = new MatchSim({
-      mode: profile.mode,
-      operator: profile.operator,
-      callsign: profile.callsign || "ROOK",
-      qa: qaMode,
-      seed: qaMode ? 7 : Date.now() & 0xffffffff,
-    });
-    phase = "match";
-    ended = false;
-    shotSeen = 0;
-    acc = 0;
-    publish();
-  };
-
-  const finishMatch = () => {
-    if (!sim || ended) return;
-    ended = true;
-    phase = "results";
-    profile.history.unshift({ place: sim.placement, kills: sim.player.kills });
-    profile.history = profile.history.slice(0, 8);
-    saveProfile(profile);
-    if (sim.won) sfx.win();
-    publish();
+    setSnap(snap);
   };
 
   const loop = (now: number) => {
-    if (dead) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    if (phase === "queue") {
-      queueCount = Math.min(50, Math.floor((queueCount + dt * 22)));
-      if (queueNames.length < queueCount) {
-        queueNames = Array.from({ length: queueCount }, (_, i) => (i === 0 ? profile.callsign || "You" : `Op ${i + 1}`));
-      }
-      if (queueCount >= 50) {
-        phase = "loading";
-        queueCount = 50;
-        tip = TIPS[Math.floor(Math.random() * TIPS.length)];
-        window.setTimeout(() => {
-          if (!dead && phase === "loading") beginSim(false);
-        }, 700);
+    if (phase === "match" && sim) {
+      const intent = input.sample(dt);
+      intent.lookX *= profile.sens;
+      intent.lookY *= profile.invertY ? -profile.sens : profile.sens;
+      sim.step(dt, intent);
+      view.render(sim, dt);
+      if (mini) view.drawMinimap(mini, sim);
+      if (sim.ended) {
+        phase = "results";
+        profile.history.unshift({ place: sim.placement, kills: sim.player?.kills ?? 0 });
+        profile.history = profile.history.slice(0, 12);
+        saveProfile(profile);
       }
     }
-    if (sim && phase === "match") {
-      const look = input.consumeLook();
-      const sens = 0.0026 * profile.sens;
-      sim.applyLook(look.x, look.y, sens, profile.invertY);
-      acc += dt;
-      const step = 1 / 40;
-      let guard = 0;
-      let pulsed = false;
-      const driving = sim.player.state === "vehicle";
-      while (acc >= step && guard < 4) {
-        const intent = input.sample(driving);
-        if (!pulsed) input.clearPulses();
-        pulsed = true;
-        sim.setVehicleInput(intent.steer, intent.throttle);
-        const gun = sim.player.weapons[sim.player.slot];
-        if (gun && !WEAPONS[gun.id].auto && intent.fire) {
-          // Semi-auto: only the rising edge. sample() doesn't know edges for buttons,
-          // so swallow repeats via fireCd which already gates rpm — allowed to hold.
-        }
-        sim.step(step, intent);
-        acc -= step;
-        guard++;
-      }
-      if (sim.shotSeq !== shotSeen) {
-        shotSeen = sim.shotSeq;
-        const g = sim.player.weapons[sim.player.slot];
-        sfx.shot(g?.id ?? "rifle");
-      }
-      if (sim.hitmarker > 0 && hitSeen !== 1) {
-        hitSeen = 1;
-        sfx.hit();
-      }
-      if (sim.hitmarker <= 0) hitSeen = 0;
-      if (sim.damageFlash > 0.3 && painSeen === 0) {
-        painSeen = 1;
-        sfx.hurt();
-      }
-      if (sim.damageFlash <= 0) painSeen = 0;
-      sfx.plane(sim.player.state === "plane");
-      if (sim.over && sim.time > (sim.won ? sim.winAt : sim.playerDeadAt) + 1.15) finishMatch();
-      if (miniCtx && minimap) {
-        const rect = minimap.getBoundingClientRect();
-        const size = Math.max(64, Math.floor(rect.width * (window.devicePixelRatio || 1)));
-        if (minimap.width !== size) {
-          minimap.width = size;
-          minimap.height = size;
-        }
-        view.drawMinimap(miniCtx, sim);
-      }
-    } else {
-      sfx.plane(false);
-    }
-    view.draw(phase === "match" ? sim : null, dt);
-    hudAcc += dt;
-    if (hudAcc > 0.1) {
-      hudAcc = 0;
-      if (phase === "match" || phase === "queue" || phase === "results") publish();
-    }
+    push();
     raf = requestAnimationFrame(loop);
   };
-
-  const onResize = () => view.resize();
-  window.addEventListener("resize", onResize);
-  view.resize();
-  publish();
   raf = requestAnimationFrame(loop);
+  push();
 
-  window.__controlsTest = {
-    getYaw: () => sim?.controlledYaw() ?? 0,
-    getSpeed: () => sim?.controlledSpeed() ?? 0,
-    setKeys: (codes: string[]) => input.setForced(codes),
-    setSteer: (v: number) => {
-      input.steerOverride = v;
-    },
-  };
-
-  return {
-    destroy: () => {
-      dead = true;
+  const api: GameApi = {
+    destroy() {
       cancelAnimationFrame(raf);
-      input.detach();
-      window.removeEventListener("resize", onResize);
-      sfx.plane(false);
-      view.destroy();
-      if (window.__controlsTest) delete window.__controlsTest;
+      view.dispose();
+      sfx.dispose();
     },
-    unlock: () => sfx.unlock(),
-    setStick: (x, y, on) => {
+    unlock() {
+      if (window.matchMedia("(pointer: coarse)").matches) return;
+      canvas.requestPointerLock?.();
+    },
+    login(name: string) {
+      profile.callsign = (name || "ROOK").slice(0, 14).toUpperCase();
+      saveProfile(profile);
+      phase = "lobby";
+      push();
+    },
+    setMode(m) {
+      profile.mode = m;
+      saveProfile(profile);
+      push();
+    },
+    setOperator(i) {
+      profile.operator = i;
+      saveProfile(profile);
+      push();
+    },
+    setSens(v) {
+      profile.sens = v;
+      saveProfile(profile);
+      push();
+    },
+    setHud(v) {
+      profile.hud = v;
+      saveProfile(profile);
+      push();
+    },
+    setStickScale(v) {
+      profile.stick = v;
+      saveProfile(profile);
+      push();
+    },
+    setInvert(v) {
+      profile.invertY = v;
+      saveProfile(profile);
+      push();
+    },
+    setQuality(q) {
+      profile.quality = q;
+      saveProfile(profile);
+      push();
+    },
+    setVolume(v) {
+      profile.volume = v;
+      sfx.setVolume(v);
+      saveProfile(profile);
+      push();
+    },
+    setStick(x, y, on) {
       input.stickX = x;
       input.stickY = y;
       input.stickOn = on;
     },
-    setHold: (name, down) => {
+    setHold(name, down) {
       if (name === "fire") input.hudFire = down;
       else if (name === "aim") input.hudAim = down;
       else input.sprint = down;
     },
-    toggleCrouch: () => {
+    pulse(name) {
+      (input.pulses as any)[name] = true;
+    },
+    toggleCrouch() {
       input.crouch = !input.crouch;
     },
-    pulse: (name) => {
-      input.pulses[name] = true;
-    },
-    look: (dx, dy) => {
-      input.lookX += dx;
-      input.lookY += dy;
-    },
-    slot: (index) => {
-      input.pulses.slot = index;
-    },
-    login: (name) => {
-      profile.callsign = name.trim().slice(0, 14) || "ROOK";
-      saveProfile(profile);
-      phase = "lobby";
-      publish();
-    },
-    setMode: (mode) => {
-      profile.mode = mode;
-      saveProfile(profile);
-      publish();
-    },
-    setOperator: (index) => {
-      profile.operator = index;
-      saveProfile(profile);
-      publish();
-    },
-    startMatch: () => {
-      if (phase === "queue" || phase === "loading" || phase === "match") return;
-      phase = "queue";
-      queueCount = 1;
-      queueNames = [profile.callsign || "You"];
-      sim = null;
-      publish();
-    },
-    startQa: () => beginSim(true),
-    leave: () => {
-      sim = null;
-      phase = "lobby";
-      settings = false;
-      input.setForced([]);
-      input.forced = null;
-      publish();
-    },
-    again: () => {
-      phase = "queue";
-      queueCount = 1;
-      queueNames = [profile.callsign || "You"];
-      sim = null;
-      publish();
-    },
-    toggleSettings: () => {
+    toggleSettings() {
       settings = !settings;
-      publish();
+      push();
     },
-    setSens: (n) => {
-      profile.sens = n;
-      saveProfile(profile);
-      publish();
+    leave() {
+      phase = "lobby";
+      sim = null;
+      settings = false;
+      push();
     },
-    setHud: (n) => {
-      profile.hud = n;
-      saveProfile(profile);
-      publish();
+    again() {
+      phase = "lobby";
+      sim = null;
+      settings = false;
+      push();
     },
-    setStickScale: (n) => {
-      profile.stick = n;
-      saveProfile(profile);
-      publish();
-    },
-    setInvert: (v) => {
-      profile.invertY = v;
-      saveProfile(profile);
-      publish();
-    },
-    setQuality: (q) => {
-      profile.quality = q;
-      saveProfile(profile);
-      publish();
-    },
-    setVolume: (n) => {
-      profile.volume = n;
-      sfx.volume = n;
-      saveProfile(profile);
-      publish();
+    startMatch() {
+      phase = "loading";
+      push();
+      setTimeout(() => {
+        sim = new MatchSim(profile.callsign, profile.mode, profile.operator);
+        phase = "match";
+        push();
+      }, 800);
     },
   };
-}
-
-declare global {
-  interface Window {
-    __controlsTest?: {
-      getYaw: () => number;
-      getSpeed: () => number;
-      setSteer?: (v: number) => void;
-      setKeys?: (codes: string[]) => void;
-    };
-  }
+  liveApi = api;
+  return api;
 }
